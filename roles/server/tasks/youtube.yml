@@ -9,6 +9,7 @@
       - yt-dlp
       - python-curl_cffi
       - curl-impersonate
+      - jq
     state: present
   become: true
 #

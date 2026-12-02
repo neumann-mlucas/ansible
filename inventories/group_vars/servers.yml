@@ -7,6 +7,9 @@ jellyfin_media_path: /mnt/media
 youtube_newsboat_urls: "{{ syncthing_share_path }}/newsboat-urls.txt"
 youtube_sync_schedule: hourly
 youtube_retention_days: 14
+youtube_keep_min: 3
+youtube_keep_max: 9
+youtube_max_disk_percent: 90
 glance_port: 8280
 readeck_port: 8750
 taskchampion_port: 53589

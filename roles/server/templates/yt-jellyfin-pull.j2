@@ -1,7 +1,11 @@
 #!/bin/sh
 # yt-jellyfin-pull — download YouTube videos into the Jellyfin library.
-#   yt-jellyfin-pull            # sync: read newsboat urls, pull new videos
+#   yt-jellyfin-pull            # sync: pull subscribed channels from newsboat urls, then prune
 #   yt-jellyfin-pull URL [URL]  # on-demand: pull specific video/playlist/channel
+# Retention, applied after each sync:
+#   - subscribed channel: keep the newest {{ youtube_keep_min }} videos, at most {{ youtube_keep_max }};
+#     drop videos uploaded over {{ youtube_retention_days }} days ago beyond the minimum.
+#   - any other video (on-demand pull, unsubscribed channel): drop {{ youtube_retention_days }} days after download.
 set -eu
 
 # Serialize: prevent overlapping runs (timer + manual invocation) racing on fragments.
@@ -12,22 +16,106 @@ flock -n 9 || { echo "another yt-jellyfin-pull in progress; exiting" >&2; exit 0
 MEDIA_DIR="{{ jellyfin_media_path }}/youtube"
 ARCHIVE="$MEDIA_DIR/.archive"
 NEWSBOAT_URLS="{{ youtube_newsboat_urls }}"
+KEEP_MIN="{{ youtube_keep_min }}"
+KEEP_MAX="{{ youtube_keep_max }}"
+RETENTION_DAYS="{{ youtube_retention_days }}"
+CUTOFF_DATE=$(date -d "$RETENTION_DAYS days ago" +%Y%m%d)
+MAX_DISK_PERCENT="{{ youtube_max_disk_percent }}"
 
 mkdir -p "$MEDIA_DIR"
 
-if [ "$#" -eq 0 ]; then
-  [ -r "$NEWSBOAT_URLS" ] || {
-    echo "no newsboat urls at $NEWSBOAT_URLS" >&2
-    exit 0
+# Succeed if the filesystem that holds MEDIA_DIR is below MAX_DISK_PERCENT used.
+disk_ok() {
+  used=$(df --output=pcent "$MEDIA_DIR" | tail -n 1 | tr -dc '0-9')
+  [ "$used" -lt "$MAX_DISK_PERCENT" ] && return 0
+  echo "disk ${used}% used (limit ${MAX_DISK_PERCENT}%); skipping downloads" >&2
+  return 1
+}
+
+pull() {
+  yt-dlp --batch-file - \
+    --download-archive "$ARCHIVE" \
+    --write-info-json --write-thumbnail --no-write-playlist-metafiles \
+    --write-subs --write-auto-subs --sub-langs 'en,en-orig,en-US,en-GB' --convert-subs srt --embed-subs \
+    --ignore-errors \
+    -f 'bv*[height<=1080]+ba/b[height<=1080]' \
+    --merge-output-format mkv \
+    -o "$MEDIA_DIR/%(uploader)s/%(title)s [%(id)s].%(ext)s" \
+    "$@"
+}
+
+# Print the channel id of every YouTube feed in the newsboat urls file.
+subscribed_channels() {
+  awk 'match($1, /youtube\.com\/feeds\/videos\.xml\?channel_id=[A-Za-z0-9_-]+/) {
+    print substr($1, RSTART + 40, RLENGTH - 40)
+  }' "$NEWSBOAT_URLS"
+}
+
+# Delete every file of each video that the retention rules above reject.
+# Arg 1: file with one subscribed channel id per line.
+prune() {
+  recent=$(mktemp)
+  find "$MEDIA_DIR" -mindepth 2 -maxdepth 2 -name '*.info.json' -mtime "-$RETENTION_DAYS" >"$recent"
+  find "$MEDIA_DIR" -mindepth 2 -maxdepth 2 -name '*.info.json' \
+    -exec jq -r 'select(.upload_date and .id and .channel_id)
+      | [.channel_id, .upload_date, .id, input_filename] | @tsv' {} + |
+    sort -t "$(printf '\t')" -k1,1 -k2,2r |
+    awk -F '\t' -v min="$KEEP_MIN" -v max="$KEEP_MAX" -v cutoff="$CUTOFF_DATE" '
+      FILENAME == ARGV[1] { subscribed[$1] = 1; next }
+      FILENAME == ARGV[2] { recent[$0] = 1; next }
+      {
+        rank = ($1 == channel) ? rank + 1 : 1
+        channel = $1
+        if ($1 in subscribed) drop = rank > max || (rank > min && $2 < cutoff)
+        else drop = !($4 in recent)
+        if (drop) { sub(/\/[^\/]*$/, "", $4); print $4 "\t" $3 }
+      }' "$1" "$recent" - |
+    while IFS="$(printf '\t')" read -r dir id; do
+      find "$dir" -maxdepth 1 -type f -name "*\[$id\]*" -delete
+    done
+  rm -f "$recent"
+}
+
+if [ "$#" -gt 0 ]; then
+  disk_ok || exit 1
+  printf '%s\n' "$@" | pull
+  exit
+fi
+
+[ -r "$NEWSBOAT_URLS" ] || {
+  echo "no newsboat urls at $NEWSBOAT_URLS" >&2
+  exit 0
+}
+
+subs=$(mktemp)
+trap 'rm -f "$subs"' EXIT
+subscribed_channels >"$subs"
+
+# Pull each channel's videos tab, not the feed: yt-dlp cannot parse the Atom feed and
+# falls back to its newest video only. The tab lists newest first, without shorts or streams.
+# approximate_date gives each entry a timestamp before full extraction, so the filters
+# below stop a channel without fetching older videos. Filters are OR-ed: take an entry if it
+# is among the newest KEEP_MIN or uploaded after the cutoff; stop at the first that is neither.
+# Prune first to free space, then pull one channel at a time so the disk check runs between
+# channels, in random order so a full disk does not always starve the same channels.
+# Sleep between downloads to avoid YouTube rate limits on large backfills.
+# Exit with the highest yt-dlp status (1 = some video failed).
+prune "$subs"
+cutoff_ts=$(date -d "$RETENTION_DAYS days ago" +%s)
+rc=0
+while read -r channel; do
+  disk_ok || break
+  echo "https://www.youtube.com/channel/$channel/videos" |
+    pull --extractor-args youtubetab:approximate_date \
+      --playlist-items ":$KEEP_MAX" \
+      --sleep-interval 5 --max-sleep-interval 20 \
+      --break-match-filters "playlist_index<=$KEEP_MIN" \
+      --break-match-filters "timestamp>=?$cutoff_ts" || {
+    status=$?
+    [ "$status" -gt "$rc" ] && rc=$status
   }
-  awk '/youtube\.com\/feeds/ {print $1}' "$NEWSBOAT_URLS"
-else
-  printf '%s\n' "$@"
-fi | yt-dlp --batch-file - \
-  --download-archive "$ARCHIVE" \
-  --write-info-json --write-thumbnail \
-  --write-subs --write-auto-subs --sub-langs 'en,en-orig,en-US,en-GB' --convert-subs srt --embed-subs \
-  --ignore-errors \
-  -f 'bv*[height<=1080]+ba/b[height<=1080]' \
-  --merge-output-format mkv \
-  -o "$MEDIA_DIR/%(uploader)s/%(title)s [%(id)s].%(ext)s"
+done <<EOF
+$(shuf "$subs")
+EOF
+prune "$subs"
+exit "$rc"
