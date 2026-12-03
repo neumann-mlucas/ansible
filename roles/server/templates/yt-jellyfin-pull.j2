@@ -37,8 +37,8 @@ pull() {
     --download-archive "$ARCHIVE" \
     --write-info-json --write-thumbnail --no-write-playlist-metafiles \
     --write-subs --write-auto-subs --sub-langs 'en,en-orig,en-US,en-GB' --convert-subs srt --embed-subs \
-    --ignore-errors \
-    -f 'bv*[height<=1080]+ba/b[height<=1080]' \
+    --ignore-errors --no-progress \
+    -f'bv*[height<=1080]+ba/b[height<=1080]' \
     --merge-output-format mkv \
     -o "$MEDIA_DIR/%(uploader)s/%(title)s [%(id)s].%(ext)s" \
     "$@"
