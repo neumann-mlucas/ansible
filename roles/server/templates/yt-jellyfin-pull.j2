@@ -112,7 +112,8 @@ while read -r channel; do
       --break-match-filters "playlist_index<=$KEEP_MIN" \
       --break-match-filters "timestamp>=?$cutoff_ts" || {
     status=$?
-    [ "$status" -gt "$rc" ] && rc=$status
+    # 101: a break filter stopped the channel, which is the normal end of a channel.
+    [ "$status" -ne 101 ] && [ "$status" -gt "$rc" ] && rc=$status
   }
 done <<EOF
 $(shuf "$subs")
