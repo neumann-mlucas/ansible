@@ -13,8 +13,7 @@ cargo_tools:
   - cargo-llvm-cov
   - cargo-mutants
   - dprint
-go_tools:
-  - github.com/wakatara/harsh
+go_tools: []
 
 taskwarrior_sync_url: "http://{{ hostvars['homeserver'].static_ip }}:{{ hostvars['homeserver'].taskchampion_port }}"
 # Vaulted below: taskwarrior_client_id, taskwarrior_encryption_secret, restic_password
